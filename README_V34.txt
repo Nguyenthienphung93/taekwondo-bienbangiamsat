@@ -1,0 +1,1 @@
+V3.4: Mã hội viên VTF cố định cho ghi chú. Dùng trạng thái Thi xong của bảng VTF, không bắt buộc đủ 7 cột điểm. Chép đè index.html; tiện ích V3.3 vẫn tương thích. Kiểm tra kết quả và xác nhận kỳ thi kết thúc trước khi nhập.

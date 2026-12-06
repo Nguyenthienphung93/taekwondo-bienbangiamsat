@@ -1,0 +1,1 @@
+chrome.runtime.onMessage.addListener((msg,sender,reply)=>{if(sender.id!==chrome.runtime.id||msg.type!=='NTP_RECEIVE')return;if(!document.getElementById('smartScanReady')){reply({ok:false});return}window.postMessage({type:'NTP_SMART_SCAN_V33',payload:msg.payload},location.origin);reply({ok:true});});
