@@ -7,7 +7,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-import os, json, base64, re, html, unicodedata, sqlite3, secrets, time, threading, hmac
+import os, json, base64, re, html, unicodedata, sqlite3, secrets, time, threading, hmac, hashlib
 from contextlib import closing
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
@@ -146,6 +146,8 @@ def init_history():
         for column in ('absent','failed','passed'):
             if column not in existing:
                 c.execute(f'ALTER TABLE reports ADD COLUMN {column} INTEGER')
+        if 'key_hash' not in existing:
+            c.execute('ALTER TABLE reports ADD COLUMN key_hash TEXT')
         if 'judges' not in existing:
             c.execute('ALTER TABLE reports ADD COLUMN judges TEXT')
         for row in c.execute('SELECT id,pdf FROM reports WHERE expires>? AND judges IS NULL',(time.time(),)).fetchall():
@@ -180,20 +182,28 @@ def report_filename(d):
     if not names: names=['CLB']
     return 'Biên bản giám sát '+', '.join(names)+' - '+datetime.fromisoformat(d['date']).strftime('%d-%m-%Y')+'.pdf'
 
-def save_history(d,pdf,rid=None):
+def valid_recovery_key(key):
+    return isinstance(key,str) and re.fullmatch(r'[A-Za-z0-9_-]{32}',key) is not None
+
+def key_digest(key):
+    return hashlib.sha256(key.encode('ascii')).hexdigest()
+
+def key_matches(stored,key):
+    return bool(stored and valid_recovery_key(key) and hmac.compare_digest(stored,key_digest(key)))
+
+def save_history(d,pdf,rid,key):
     closed=datetime.fromisoformat(d['closed_at']).timestamp(); expires=closed+RETENTION
-    rid=rid or secrets.token_hex(16)
     with closing(history_db()) as c,c:
         total=sum(r['quantity'] for r in d['rows'])
         absent=sum(r['absent'] for r in d['rows'])
         failed=sum(r['failed'] for r in d['rows'])
-        c.execute('INSERT OR IGNORE INTO reports(id,created,expires,association,codes,clubs,supervisor,exam_date,total,filename,pdf,absent,failed,passed,judges) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(rid,closed,expires,d['association'],d['code'],d['club'],d['supervisor'],d['date'],total,report_filename(d),pdf,absent,failed,total-absent-failed,json.dumps(d['judges'],ensure_ascii=False)))
+        c.execute('INSERT OR IGNORE INTO reports(id,created,expires,association,codes,clubs,supervisor,exam_date,total,filename,pdf,absent,failed,passed,judges,key_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(rid,closed,expires,d['association'],d['code'],d['club'],d['supervisor'],d['date'],total,report_filename(d),pdf,absent,failed,total-absent-failed,json.dumps(d['judges'],ensure_ascii=False),key_digest(key)))
     return rid,datetime.fromtimestamp(expires,VN).isoformat()
 
 def history_list():
     cleanup_history()
     with closing(history_db()) as c:
-        return [dict(r) for r in c.execute('SELECT id,created,expires,association,codes,clubs,supervisor,exam_date,total,filename,absent,failed,passed,judges FROM reports WHERE expires>? ORDER BY created DESC',(time.time(),))]
+        return [dict(r) for r in c.execute('SELECT id,created,expires,association,codes,clubs,exam_date,total,filename,absent,failed,passed,CASE WHEN key_hash IS NULL THEN 0 ELSE 1 END AS recoverable FROM reports WHERE expires>? ORDER BY created DESC',(time.time(),))]
 
 init_history()
 OCR_LOCK=threading.Lock()
@@ -245,17 +255,28 @@ class Handler(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header('Cache-Control','no-store, max-age=0')
         super().end_headers()
+    def do_HEAD(self):
+        if self.path in ('/privacy','/privacy/','/privacy.html'):
+            self.path='/privacy.html'; return super().do_HEAD()
+        if self.path in ('/','/index.html','/logo.png'):
+            if self.path=='/': self.path='/index.html'
+            return super().do_HEAD()
+        self.send_error(404)
     def do_GET(self):
         if self.path=='/api/history' or self.path.startswith('/api/history/'):
             if self.path=='/api/history': self.send_json(history_list()); return
             rid=self.path.rsplit('/',1)[-1]
             if not re.fullmatch(r'[0-9a-f]{32}',rid): self.send_error(404); return
             with closing(history_db()) as c:
-                r=c.execute('SELECT pdf,filename FROM reports WHERE id=? AND expires>?',(rid,time.time())).fetchone()
+                r=c.execute('SELECT pdf,filename,key_hash FROM reports WHERE id=? AND expires>?',(rid,time.time())).fetchone()
             if r is None: self.send_json({'error':'Biên bản không còn hoặc đã hết hạn.'},404); return
+            if not key_matches(r['key_hash'],self.headers.get('X-Report-Key')):
+                self.send_json({'error':'Biên bản này cần mã khôi phục hợp lệ. Biên bản cũ chưa có mã sẽ không tải lại được.'},403); return
             self.send_response(200); self.send_header('Content-Type','application/pdf'); self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(r['filename'])); self.send_header('Content-Length',str(len(r['pdf']))); self.end_headers(); self.wfile.write(r['pdf']); return
         if self.path=='/api/units': self.send_json(units()); return
         if self.path=='/api/clubs': self.send_json([{k:c.get(k,'') for k in ('code','name','location','association')} for c in load_clubs()]); return
+        if self.path in ('/privacy','/privacy/','/privacy.html'):
+            self.path='/privacy.html'; return super().do_GET()
         if self.path=='/logo.png': return super().do_GET()
         if self.path in ('/','/index.html'): self.path='/index.html'; return super().do_GET()
         self.send_error(404)
@@ -287,8 +308,9 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             length=int(self.headers['Content-Length']);
             if not 0<length<=8_000_000: raise ValueError('Dữ liệu quá lớn.')
-            d=json.loads(self.rfile.read(length)); d['closed_at']=datetime.now(VN).isoformat(); rid=d.pop('preview_id',None)
+            d=json.loads(self.rfile.read(length)); d['closed_at']=datetime.now(VN).isoformat(); rid=d.pop('preview_id',None); key=d.pop('recovery_key',None)
             if self.path=='/api/commit' and (not isinstance(rid,str) or not re.fullmatch(r'[0-9a-f]{32}',rid)): raise ValueError('Vui lòng xem trước biên bản.')
+            if self.path=='/api/commit' and not valid_recovery_key(key): raise ValueError('Thiếu mã khôi phục. Vui lòng xem trước lại biên bản.')
             pdf=create_pdf(d)
             if 'clubs' in d:
                 d['clubs']=[dict(c,code=canonical_club_code(c['code'])) for c in d['clubs']]
@@ -297,14 +319,16 @@ class Handler(SimpleHTTPRequestHandler):
             committed=self.path=='/api/commit'
             expires=None
             if committed:
-                save_history(d,pdf,rid)
+                save_history(d,pdf,rid,key)
                 with closing(history_db()) as c:
-                    saved=c.execute('SELECT pdf,created,expires FROM reports WHERE id=?',(rid,)).fetchone()
+                    saved=c.execute('SELECT pdf,created,expires,key_hash FROM reports WHERE id=? AND expires>?',(rid,time.time())).fetchone()
+                if saved is None or not key_matches(saved['key_hash'],key):
+                    self.send_json({'error':'Không có quyền truy cập biên bản này.'},403); return
                 pdf=saved['pdf']; d['closed_at']=datetime.fromtimestamp(saved['created'],VN).isoformat(); expires=datetime.fromtimestamp(saved['expires'],VN).isoformat()
             else:
-                rid=secrets.token_hex(16)
+                rid=secrets.token_hex(16); key=secrets.token_urlsafe(24)
             with fitz.open(stream=pdf,filetype='pdf') as f: pages=[base64.b64encode(page.get_pixmap(matrix=fitz.Matrix(1.6,1.6)).tobytes('png')).decode() for page in f]
-            self.send_json({'pdf':base64.b64encode(pdf).decode(),'pages':pages,'closed_at':d['closed_at'],'preview_id':rid,'history_id':rid if committed else None,'expires_at':expires})
+            self.send_json({'pdf':base64.b64encode(pdf).decode(),'pages':pages,'closed_at':d['closed_at'],'preview_id':rid,'history_id':rid if committed else None,'recovery_key':key,'expires_at':expires})
         except Exception as e: self.send_json({'error':str(e)},400)
 if __name__=='__main__':
-    port=int(os.getenv('PORT','8000')); print(f'App Giam sat V3.7: http://localhost:{port} | {ROOT}',flush=True); cleanup_history(); threading.Thread(target=cleanup_loop,daemon=True).start(); ThreadingHTTPServer(('0.0.0.0',port),Handler).serve_forever()
+    port=int(os.getenv('PORT','8000')); print(f'App Giam sat V4.0 Privacy: http://localhost:{port} | {ROOT}',flush=True); cleanup_history(); threading.Thread(target=cleanup_loop,daemon=True).start(); ThreadingHTTPServer(('0.0.0.0',port),Handler).serve_forever()
